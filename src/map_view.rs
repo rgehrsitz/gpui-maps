@@ -4306,7 +4306,30 @@ enum SpaceTextureLoad {
     Uploaded { has_starmap: bool, has_clouds: bool },
 }
 
+/// The final colour pass of a map frame, before presentation or readback.
+/// The camera and projection belong to this exact frame. Record commands
+/// in the supplied encoder and leave submission to the map.
+pub struct OverlayFrame<'a> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+    pub encoder: &'a mut wgpu::CommandEncoder,
+    pub color: &'a wgpu::TextureView,
+    pub format: wgpu::TextureFormat,
+    pub camera: &'a Camera,
+    pub flat_matrix: glam::DMat4,
+    pub globe: &'a crate::render::globe::GlobeFrame,
+    pub scale: f32,
+}
+
+/// A host-supplied GPU pass. Return true while asynchronous work needs
+/// another frame. Recreate cached resources on device or format changes.
+pub trait FrameOverlay {
+    fn draw(&mut self, frame: OverlayFrame<'_>) -> bool;
+}
+
 pub struct MapView {
+    frame_overlay: Option<Box<dyn FrameOverlay>>,
+    overlay_pending: bool,
     /// The camera and every ease steering it. The ONLY writer of pitch,
     /// bearing, zoom and centre -- see `crate::camera_control`, and
     /// `tests/camera_is_written_by_the_controller.rs`, which fails the build
@@ -5506,6 +5529,8 @@ impl MapView {
         // longitude no later write would ever produce. See `wrap_lon`.
         let center_lon = wrap_lon(center_lon);
         Self {
+            frame_overlay: None,
+            overlay_pending: false,
             camera_control: crate::camera_control::CameraController::new(
                 Camera {
                     center_lon,
@@ -6010,6 +6035,13 @@ impl MapView {
         // without moving the camera. Without the drop, a map already on
         // screen would keep drawing curved until the user panned.
         self.drop_tile_matrix_records();
+    }
+
+    /// Replace or remove the final GPU pass and invalidate the current frame.
+    pub fn set_frame_overlay(&mut self, overlay: Option<Box<dyn FrameOverlay>>) {
+        self.frame_overlay = overlay;
+        self.overlay_pending = false;
+        self.frame_dirty = true;
     }
 
     /// Repeat the vector basemap horizontally on flat frames. Disabled by
@@ -6948,7 +6980,7 @@ impl MapView {
         let now = UnchangedFrame { camera: *self.camera_control.camera(), placement };
         !frame_is_unchanged(
             skip_unchanged,
-            self.frame_dirty || !self.observing_self,
+            self.frame_dirty || self.overlay_pending || !self.observing_self,
             // Keyframed dots move only where they are drawn: on the globe.
             self.camera_in_motion()
                 || (self.globe_enabled
@@ -22162,6 +22194,23 @@ impl MapView {
 
         if let Some(timer) = gpu.pass_timer.as_ref() {
             timer.end_frame(symbol_pass_ran);
+        }
+        if let Some(overlay) = self.frame_overlay.as_mut() {
+            let camera = self.camera_control.camera();
+            self.overlay_pending = overlay.draw(OverlayFrame {
+                device: &gpu.ctx.device,
+                queue: &gpu.ctx.queue,
+                encoder: &mut encoder,
+                color: &color_view,
+                format: gpu.color_format,
+                camera,
+                flat_matrix: camera.view_projection_f64(),
+                globe: &globe_frame,
+                scale: host.scale_factor(),
+            });
+            if self.overlay_pending {
+                host.request_animation_frame();
+            }
         }
         // A grab copies this frame last, after every pass that draws into
         // it. A surface not yet reconfigured `COPY_SRC` leaves it owed.

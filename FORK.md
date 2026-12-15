@@ -12,6 +12,10 @@ The renderer visits neighboring worlds using equivalent cameras offset by whole 
 
 The live window retains one color texture and matching depth view per GPU state. A size or format change replaces the pair. Explicit offscreen captures still allocate their own targets. A new render starts before the completed image is uploaded to GPUI so the background readback can overlap that upload. Only one readback is outstanding. An unchanged frame still paints the previous image.
 
+## Frame overlays
+
+Use `MapView::set_frame_overlay` to record an optional final pass against the current color target before readback. The host owns submission. Use the supplied logical camera, globe projection and scale for placement. The overlay owns its own world repetition, clipping and resource lifetime. Return true from `FrameOverlay::draw` while waiting for data that requires a repaint. Check that an idle camera displays asynchronously loaded content and stops requesting frames once work completes.
+
 ## Verification
 
 Run `cargo test --locked --no-default-features --test world_copies`. The tests exercise the controller, tile selection, culling and projected tile edges. They use short viewports for negative zoom levels, preserving the vertical coverage constraint. Include visible Windows runs for both projections, repeated drags in both directions, resize and wheel zoom. Compare full-resolution panning at 3840 × 2160 with the same input and display conditions. Desktop updates and application presentation calls are distinct measurements.
