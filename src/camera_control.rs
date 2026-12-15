@@ -1283,6 +1283,7 @@ pub struct CameraController {
     /// to exercise the flat arithmetic past the antimeridian that the
     /// globe's flat regime (z12 and up) still relies on.
     plain_bounds: bool,
+    world_copies: bool,
     /// See [`Self::set_eye_limits`].
     eye_limits: Option<(f32, f64)>,
 }
@@ -1302,10 +1303,14 @@ pub const PLAIN_SETTLE_DURATION: Duration = Duration::from_millis(350);
 /// pose already fits (and for a degenerate viewport).
 #[must_use]
 pub fn plain_constrain(lon: f64, lat: f64, zoom: f64, width_px: f64, height_px: f64) -> (f64, f64, f64) {
+    constrain_view(lon, lat, zoom, width_px, height_px, false)
+}
+
+fn constrain_view(lon: f64, lat: f64, zoom: f64, width_px: f64, height_px: f64, world_copies: bool) -> (f64, f64, f64) {
     if !(width_px >= 1.0 && height_px >= 1.0) || !lon.is_finite() || !lat.is_finite() || !zoom.is_finite() {
         return (lon, lat, zoom);
     }
-    let zoom = zoom.max(plain_cover_zoom(width_px, height_px));
+    let zoom = zoom.max(plain_cover_zoom(if world_copies { 0.0 } else { width_px }, height_px));
     let world = crate::geo::TILE_SIZE * 2f64.powf(zoom);
     let (fx, fy) = crate::geo::lon_lat_to_tile_xy(lon, lat, 0.0);
     // The Mercator square's own top and bottom (`lon_lat_to_tile_xy`
@@ -1316,7 +1321,7 @@ pub fn plain_constrain(lon: f64, lat: f64, zoom: f64, width_px: f64, height_px: 
     let (x, y) = (fx * world, fy * world);
     let (w2, h2) = (width_px / 2.0, height_px / 2.0);
     let clamp_axis = |v: f64, lo: f64, hi: f64, half: f64| if hi - lo <= 2.0 * half { 0.5 * (lo + hi) } else { v.clamp(lo + half, hi - half) };
-    let nx = clamp_axis(x, 0.0, world, w2);
+    let nx = if world_copies { x } else { clamp_axis(x, 0.0, world, w2) };
     let ny = clamp_axis(y, min_y, max_y, h2);
     if nx == x && ny == y {
         return (lon, lat, zoom);
@@ -1377,6 +1382,7 @@ impl CameraController {
             low_zoom_pitch_limit: true,
             plain_settling: false,
             plain_bounds: true,
+            world_copies: false,
             eye_limits: None,
         }
         .with_pitch_limited()
@@ -1583,7 +1589,7 @@ impl CameraController {
         self.plain_settling = false;
         if was && !enabled {
             let c = self.camera;
-            let (lon, lat, zoom) = plain_constrain(c.center_lon, c.center_lat, c.zoom, f64::from(c.viewport_width_px), f64::from(c.viewport_height_px));
+            let (lon, lat, zoom) = constrain_view(c.center_lon, c.center_lat, c.zoom, f64::from(c.viewport_width_px), f64::from(c.viewport_height_px), self.world_copies);
             if (lon, lat, zoom) != (c.center_lon, c.center_lat, c.zoom) {
                 self.plain_settling = true;
                 self.ease_to(CameraTarget { center: Some((lon, lat)), zoom: Some(zoom), ..CameraTarget::default() }, PLAIN_SETTLE_DURATION);
@@ -1608,7 +1614,7 @@ impl CameraController {
         }
         let (w, h) = (f64::from(self.camera.viewport_width_px), f64::from(self.camera.viewport_height_px));
         let c = self.camera;
-        let (lon, lat, zoom) = plain_constrain(c.center_lon, c.center_lat, c.zoom, w, h);
+        let (lon, lat, zoom) = constrain_view(c.center_lon, c.center_lat, c.zoom, w, h, self.world_copies);
         if (lon, lat, zoom) != (c.center_lon, c.center_lat, c.zoom) {
             self.camera.center_lon = lon;
             self.camera.center_lat = lat;
@@ -1618,7 +1624,7 @@ impl CameraController {
             }
         }
         let t = self.zoom_target;
-        let (tlon, tlat, tzoom) = plain_constrain(t.center_lon, t.center_lat, t.zoom, w, h);
+        let (tlon, tlat, tzoom) = constrain_view(t.center_lon, t.center_lat, t.zoom, w, h, self.world_copies);
         if (tlon, tlat, tzoom) != (t.center_lon, t.center_lat, t.zoom) {
             // An anchored zoom held at the edge cannot keep its anchor (the
             // anchor's centre is past the edge): it eases to the clamped
@@ -1630,11 +1636,24 @@ impl CameraController {
         self.zoom_target.zoom = tzoom;
         if let Some(motion) = &mut self.motion {
             let to = motion.to;
-            let (mlon, mlat, mzoom) = plain_constrain(to.center_lon, to.center_lat, to.zoom, w, h);
+            let (mlon, mlat, mzoom) = constrain_view(to.center_lon, to.center_lat, to.zoom, w, h, self.world_copies);
             motion.to.center_lon = mlon;
             motion.to.center_lat = mlat;
             motion.to.zoom = mzoom;
         }
+    }
+
+    /// Allow horizontal repetition while retaining the Mercator latitude limits.
+    pub fn set_world_copies(&mut self, enabled: bool) {
+        if self.world_copies != enabled {
+            self.world_copies = enabled;
+            self.constrain_plain();
+        }
+    }
+
+    /// Whether the flat vector map draws adjacent worlds.
+    pub fn world_copies(&self) -> bool {
+        self.world_copies
     }
 
     /// Whether `camera`'s frame is on the globe, for this controller.

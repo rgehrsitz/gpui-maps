@@ -1,0 +1,17 @@
+# Windows presentation and continuous flat vector maps
+
+This fork tracks [swatmobility/gpui-maps](https://github.com/swatmobility/gpui-maps). The first changes build on e31a95c, version 0.9.1. Pin consumers to a tested Git revision. Merge upstream changes into a review branch and rerun the checks below before advancing the pin.
+
+## Horizontal repetition
+
+Call `map.set_world_copies(true)` before `map.set_globe_enabled(false)` to start a flat vector map. The default stays bounded. The camera keeps its longitude normalized and constrains latitude and minimum zoom to cover the viewport height. The width can span multiple worlds. Globe frames keep the spherical coverage algorithm. The flat regime of a globe-enabled map uses the same horizontal repetition when enabled.
+
+The renderer visits neighboring worlds using equivalent cameras offset by whole turns. It fetches and caches canonical tiles once, then gives each visible copy a separate transform, including clipped fallback draws. This is limited to the vector basemap. Symbols, independent overlays, picking and raster layers need separate support. The world search is bounded to 32 neighbors per side and the existing tile budget still applies. Extreme pitch and mixed levels of detail need independent qualification.
+
+## Windows presentation
+
+The live window retains one color texture and matching depth view per GPU state. A size or format change replaces the pair. Explicit offscreen captures still allocate their own targets. A new render starts before the completed image is uploaded to GPUI so the background readback can overlap that upload. Only one readback is outstanding. An unchanged frame still paints the previous image.
+
+## Verification
+
+Run `cargo test --locked --no-default-features --test world_copies`. The tests exercise the controller, tile selection, culling and projected tile edges. They use short viewports for negative zoom levels, preserving the vertical coverage constraint. Include visible Windows runs for both projections, repeated drags in both directions, resize and wheel zoom. Compare full-resolution panning at 3840 × 2160 with the same input and display conditions. Desktop updates and application presentation calls are distinct measurements.

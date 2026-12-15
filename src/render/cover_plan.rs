@@ -719,6 +719,35 @@ pub fn flat_cover(camera: &Camera, zoom: impl Into<CoverZoom>) -> FlatCover {
     FlatCover { tiles, reach: nearer_cut(capped, horizon_cut), building_reach }
 }
 
+/// Camera equivalents for the visible copies of the Mercator world.
+/// A signed world offset belongs to the draw, never to the tile cache.
+/// Bound extreme aspect ratios and pitch.
+pub fn world_cameras(camera: &Camera) -> impl Iterator<Item = Camera> + '_ {
+    let (west, _, east, _) = crate::render::camera::pitch_aware_tile_bbox(camera);
+    let first = (((west + 180.0) / 360.0).floor() as i32).clamp(-32, 0);
+    let last = (((east + 180.0) / 360.0).floor() as i32).clamp(0, 32);
+    (first..=last).map(move |world| Camera {
+        center_lon: camera.center_lon - 360.0 * f64::from(world),
+        ..*camera
+    })
+}
+
+/// Fetch a tile just once even when the viewport spans multiple worlds.
+pub fn repeated_cover(camera: &Camera, request: impl Into<CoverZoom>) -> FlatCover {
+    let request = request.into();
+    let mut cover = flat_cover(camera, request);
+    for other in world_cameras(camera).filter(|c| c.center_lon != camera.center_lon) {
+        let adjacent = flat_cover(&other, request);
+        cover.reach = nearer_cut(cover.reach, adjacent.reach);
+        cover.building_reach = nearer_cut(cover.building_reach, adjacent.building_reach);
+        for tile in adjacent.tiles {
+            if cover.tiles.len() >= MAX_COVER_TILES { break; }
+            if !cover.tiles.contains(&tile) { cover.tiles.push(tile); }
+        }
+    }
+    cover
+}
+
 /// The zoom levels a cover spans, finest first, for a status line:
 /// `(finest, coarsest)`. `None` for an empty cover.
 #[must_use]

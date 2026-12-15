@@ -6,6 +6,8 @@ to the repository root, not to docs/public/.
 
 # SWAT Maps for GPUI
 
+This fork adds [continuous flat vector maps and Windows frame reuse](FORK.md).
+
 **`gpui-maps`** is a native, GPU-rendered vector-map engine for
 [GPUI](https://www.gpui.rs), the UI framework of the Zed editor, written in
 Rust on `wgpu`. A map is a GPUI view: add it to any window. No web view, no JavaScript runtime, no account

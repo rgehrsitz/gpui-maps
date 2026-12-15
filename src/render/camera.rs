@@ -620,28 +620,28 @@ pub fn pitch_aware_tile_bbox(camera: &Camera) -> (f64, f64, f64, f64) {
 /// have false positives for tiles just outside frame, which is acceptable for
 /// a culling optimization).
 pub fn tile_in_frustum(tile: TileId, camera: &Camera) -> bool {
-    let tiles_across = 2f32.powi(i32::from(tile.z));
-    let tile_world_size = WORLD_SIZE / tiles_across;
-    let min = glam::Vec3::new(tile.x as f32 * tile_world_size, tile.y as f32 * tile_world_size, 0.0);
-    let max = min + glam::Vec3::splat(tile_world_size);
+    // Match the cover and combined tile transform. At z19+ rounding the
+    // world position before projection can discard a visible edge strip.
+    let tiles_across = 2f64.powi(i32::from(tile.z));
+    let tile_world_size = f64::from(WORLD_SIZE) / tiles_across;
+    let min = glam::DVec3::new(tile.x as f64 * tile_world_size, tile.y as f64 * tile_world_size, 0.0);
+    let max = min + glam::DVec3::splat(tile_world_size);
 
-    let vp = camera.view_projection();
+    let vp = camera.view_projection_f64();
     let corners = [
-        glam::Vec3::new(min.x, min.y, 0.0),
-        glam::Vec3::new(max.x, min.y, 0.0),
-        glam::Vec3::new(min.x, max.y, 0.0),
-        glam::Vec3::new(max.x, max.y, 0.0),
+        glam::DVec3::new(min.x, min.y, 0.0),
+        glam::DVec3::new(max.x, min.y, 0.0),
+        glam::DVec3::new(min.x, max.y, 0.0),
+        glam::DVec3::new(max.x, max.y, 0.0),
     ];
 
     // If every corner is simultaneously outside the same clip-space bound
     // (e.g. all four have clip.x > clip.w), the tile is fully outside that
     // plane. If no single plane rejects all four corners, treat it as visible.
-    let clip: Vec<glam::Vec4> = corners
-        .iter()
-        .map(|c| vp * glam::Vec4::new(c.x, c.y, c.z, 1.0))
-        .collect();
+    let clip = corners
+        .map(|c| vp * glam::DVec4::new(c.x, c.y, c.z, 1.0));
 
-    let all_outside = |pred: &dyn Fn(&glam::Vec4) -> bool| clip.iter().all(pred);
+    let all_outside = |pred: &dyn Fn(&glam::DVec4) -> bool| clip.iter().all(pred);
 
     if all_outside(&|c| c.x > c.w) { return false; }
     if all_outside(&|c| c.x < -c.w) { return false; }
@@ -653,14 +653,14 @@ pub fn tile_in_frustum(tile: TileId, camera: &Camera) -> bool {
     // the same world-space "distance from the eye" number `near_distance`/
     // `far_distance` themselves compute. So the near/far bounds tested here
     // must be the *same* near/far the matrix `vp` (built moments above via
-    // `camera.view_projection()`) was actually constructed with, or this
+    // `camera.view_projection_f64()`) was actually constructed with, or this
     // culling test would disagree with the real projection -- e.g. rejecting
     // a tile as "behind the near plane" using a stale fixed threshold when
     // the live projection's near plane has since moved much closer to the
     // eye (exactly what a fixed `NEAR` constant used to do once zoom pushed
     // `near_distance` below it).
-    if all_outside(&|c| c.w <= near_distance(camera)) { return false; }
-    if all_outside(&|c| c.w >= far_distance(camera)) { return false; }
+    if all_outside(&|c| c.w <= f64::from(near_distance(camera))) { return false; }
+    if all_outside(&|c| c.w >= f64::from(far_distance(camera))) { return false; }
     true
 }
 

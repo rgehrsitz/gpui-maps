@@ -1564,6 +1564,9 @@ struct GpuState {
     /// tracking size separately, so there is exactly one source of truth for
     /// "does the depth buffer need to be (re)created".
     depth_view: Option<wgpu::TextureView>,
+    // One pair per device. Live Windows frames serialize readbacks.
+    #[cfg(windows)]
+    live_targets: Option<(wgpu::Texture, wgpu::TextureView)>,
     camera_buffer: crate::render::alloc::TrackedBuffer,
     camera_bind_group: wgpu::BindGroup,
     /// GPU-side timing for the tile and symbol passes, or `None` on a device
@@ -6009,6 +6012,16 @@ impl MapView {
         self.drop_tile_matrix_records();
     }
 
+    /// Repeat the vector basemap horizontally on flat frames. Disabled by
+    /// default. This does not duplicate symbols, raster layers or overlays.
+    pub fn set_world_copies(&mut self, enabled: bool) {
+        if self.camera_control.world_copies() != enabled {
+            self.camera_control.set_world_copies(enabled);
+            self.drop_tile_matrix_records();
+            self.frame_dirty = true;
+        }
+    }
+
     /// Moves the compass `left_px` logical points left and `down_px` down
     /// of its top-right corner (both clamped to `>= 0`), its tap target
     /// with it: a host floating cards in that corner stands the compass
@@ -8303,6 +8316,8 @@ impl MapView {
             layer: None,
             last_configured_size: None,
             depth_view: None,
+            #[cfg(windows)]
+            live_targets: None,
             camera_buffer,
             camera_bind_group,
             pass_timer,
@@ -14375,7 +14390,11 @@ impl MapView {
         let zoom = request.zoom;
         let mut reach = None;
         let mut tiles = crate::render::cover_plan::tile_cover(zoom, globe, || {
-            let cover = crate::render::cover_plan::flat_cover(camera, request);
+            let cover = if self.camera_control.world_copies() {
+                crate::render::cover_plan::repeated_cover(camera, request)
+            } else {
+                crate::render::cover_plan::flat_cover(camera, request)
+            };
             reach = cover.reach;
             if request.building_floor.is_some() {
                 self.last_building_reach.set(cover.building_reach);
@@ -17730,11 +17749,18 @@ impl gpui::Element for MapView {
         // Off macOS (and in a browser until its layer exists) the map is an image in gpui's scene, which is rebuilt
         // every frame: the newest one is painted on every paint, skipped GPU
         // pass or not.
-        if !self.hidden && self.present_in_scene() {
+        let placement = FramePlacement::of(bounds, window);
+        let owed = self.gpu_pass_owed(placement);
+        // Start the next Windows readback before uploading the last image.
+        // Still paint on skipped frames and in headless input tests.
+        let defer_image = cfg!(windows) && owed;
+        #[cfg(test)]
+        let defer_image = defer_image && !HEADLESS_PAINT.with(std::cell::Cell::get);
+        let show_image = !self.hidden && self.present_in_scene();
+        if show_image && !defer_image {
             self.offscreen.paint(bounds, self.corner_radius as f32, self.backdrop_color, window);
         }
-        let placement = FramePlacement::of(bounds, window);
-        if !self.gpu_pass_owed(placement) {
+        if !owed {
             self.sync_layer_frame(bounds, window);
             crate::render::alloc::note_paint_skipped_unchanged();
             return;
@@ -17761,6 +17787,9 @@ impl gpui::Element for MapView {
                 return;
             }
             self.render_offscreen_live(bounds, placement, window, cx);
+            if show_image && defer_image {
+                self.offscreen.paint(bounds, self.corner_radius as f32, self.backdrop_color, window);
+            }
         }
         #[cfg(target_os = "macos")]
         if self.present_in_scene {
@@ -18630,18 +18659,36 @@ impl MapView {
                 (Some(surface_texture), None)
             }
             FrameTarget::Offscreen(spec) => {
-                let texture = gpu.ctx.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("offscreen-frame"),
-                    size: wgpu::Extent3d { width: spec.width_px, height: spec.height_px, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: gpu.color_format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                });
-                let depth = gpu.pipeline.create_depth_view(&gpu.ctx, spec.width_px, spec.height_px);
-                (None, Some((texture, depth)))
+                let create_targets = || {
+                    let texture = gpu.ctx.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("offscreen-frame"),
+                        size: wgpu::Extent3d { width: spec.width_px, height: spec.height_px, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: gpu.color_format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    });
+                    let depth = gpu.pipeline.create_depth_view(&gpu.ctx, spec.width_px, spec.height_px);
+                    (texture, depth)
+                };
+                #[cfg(windows)]
+                let targets = if matches!(host, FrameHost::Window(_)) {
+                    if !gpu.live_targets.as_ref().is_some_and(|(texture, _)| {
+                        texture.width() == spec.width_px && texture.height() == spec.height_px
+                            && texture.format() == gpu.color_format
+                    }) {
+                        let pair = create_targets();
+                        gpu.live_targets = Some(pair);
+                    }
+                    gpu.live_targets.as_ref().unwrap().clone()
+                } else {
+                    create_targets()
+                };
+                #[cfg(not(windows))]
+                let targets = create_targets();
+                (None, Some(targets))
             }
         };
         let target_texture: &wgpu::Texture = match (&surface_texture, &offscreen_texture) {
@@ -19251,12 +19298,19 @@ impl MapView {
         // `shader.wgsl`'s `globe_clipping_z`, and with an untessellated quad
         // that clip cuts a straight chord rather than following the
         // silhouette. That is subdivision's job -- this plan's Task 5.
+        let camera = *self.camera_control.camera();
+        let mut worlds = Vec::new();
+        if self.camera_control.world_copies() && !globe_cover.is_globe() {
+            worlds.extend(crate::render::cover_plan::world_cameras(&camera)
+                .filter(|c| c.center_lon != camera.center_lon));
+        }
         let visible_and_culled: Vec<TileId> = if globe_cover.is_globe() {
             visible.into_iter().filter(|&t| globe_cover.tile_visible(t)).collect()
         } else {
             visible
                 .into_iter()
-                .filter(|&t| crate::render::tile_in_frustum(t, self.camera_control.camera()))
+                .filter(|&t| crate::render::tile_in_frustum(t, &camera)
+                    || worlds.iter().any(|c| crate::render::tile_in_frustum(t, c)))
                 .collect()
         };
         // The overlay's per-chunk cull box: the same flat-or-globe cover the
@@ -19484,30 +19538,29 @@ impl MapView {
                 self.matrix_written_for.insert(*tile, *self.camera_control.camera());
             }
         }
-        // A model uniform of its OWN for every clipped stand-in, parallel to
-        // `model_buffers` -- `None` wherever the draw paints its whole tile,
-        // which is every entry on a settled frame.
-        //
-        // It cannot be the tile's cached uniform the loop above just wrote:
-        // that one belongs to the ancestor TILE, which is drawn unclipped
-        // whenever it is the tile the camera actually asked for, and two
-        // missing siblings sharing one ancestor need two different clips
-        // over the same buffers in the same frame.
-        //
-        // So it is built per frame and dropped with the frame, the way the
-        // overlay's per-source uniforms below are -- and for the same
-        // reason they are: a few small uniform buffers are cheaper than the
-        // bookkeeping that would keep them, and unlike an overlay source a
-        // stand-in exists only while a tile is in flight. A settled frame
-        // allocates nothing here at all.
+        // A cached mesh can appear on both edges at once. Each copy has
+        // its own transform, including clipped ancestor stand-ins. Keep
+        // model_buffers canonical for occlusion, resources and cache eviction.
+        let mut instances = Vec::with_capacity(model_buffers.len());
+        for entry in &model_buffers {
+            let tile = entry.0;
+            if worlds.is_empty() || crate::render::tile_in_frustum(tile, &camera) {
+                instances.push((entry, &camera));
+            }
+            for world in &worlds {
+                if crate::render::tile_in_frustum(tile, world) {
+                    instances.push((entry, world));
+                }
+            }
+        }
         let clipped_models: Vec<Option<(crate::render::alloc::TrackedBuffer, wgpu::BindGroup)>> =
-            model_buffers
+            instances
                 .iter()
-                .map(|(tile, _, clip)| {
-                    if clip.is_whole() {
+                .map(|((tile, _, clip), world)| {
+                    if clip.is_whole() && world.center_lon == camera.center_lon {
                         return None;
                     }
-                    let combined = crate::render::combined_tile_matrix(self.camera_control.camera(), *tile, MVT_EXTENT as f32).to_cols_array_2d();
+                    let combined = crate::render::combined_tile_matrix(world, *tile, MVT_EXTENT as f32).to_cols_array_2d();
                     let dash_scale = crate::render::dash_scale(self.camera_control.camera(), *tile, MVT_EXTENT as f32);
                     // The same per-tile blend the cached uniform above gets,
                     // by the same expression and for the same reason: a
@@ -20005,7 +20058,7 @@ impl MapView {
         // stand-in, in which case the clipped uniform built above -- same
         // buffers either way, because the geometry being drawn IS the
         // ancestor's; only the box it may paint differs.
-        for ((_, cached, _), clipped) in model_buffers.iter().zip(&clipped_models) {
+        for (((_, cached, _), _), clipped) in instances.iter().zip(&clipped_models) {
             let model_bind_group =
                 clipped.as_ref().map_or(&cached.model_bind_group, |(_, bind_group)| bind_group);
             draws.push(crate::render::TileDraw::Legacy(&cached.buffers, model_bind_group));
@@ -20129,10 +20182,10 @@ impl MapView {
         #[cfg(feature = "probe")]
         let extrusion_draws_from = draws.len();
         if !extrusion_plan.steps.is_empty() {
-            let extrusion_tiles: Vec<(&crate::render::extrusion_gpu::ExtrusionGpu, &wgpu::BindGroup)> = model_buffers
+            let extrusion_tiles: Vec<(&crate::render::extrusion_gpu::ExtrusionGpu, &wgpu::BindGroup)> = instances
                 .iter()
                 .zip(&clipped_models)
-                .filter_map(|((_, cached, _), clipped)| {
+                .filter_map(|(((_, cached, _), _), clipped)| {
                     let model = clipped.as_ref().map_or(&cached.model_bind_group, |(_, bind_group)| bind_group);
                     cached.extrusion.as_ref().map(|gpu| (gpu, model))
                 })
