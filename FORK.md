@@ -14,6 +14,8 @@ The live window retains one color texture and matching depth view per GPU state.
 
 On Windows a completed offscreen read requests one asynchronous client-area paint after GPUI refreshes the window. Only an installed image requests a native paint. The request leaves the map's dirty state alone so a stationary view can settle. Verify the last image after an isolated change, then leave the window idle and check that submissions stop.
 
+A held pointer suppresses hover. Once its position has been drawn, the next GPU pass waits for input, a changed pose or other pending work. Test holding a drag still, resuming it and releasing it. The map should settle both during the hold and after any glide finishes.
+
 ## Frame overlays
 
 Use `MapView::set_frame_overlay` to record an optional final pass against the current color target before readback. The host owns submission. Use the supplied logical camera, globe projection and scale for placement. The overlay owns its own world repetition, clipping and resource lifetime. Return true from `FrameOverlay::draw` while waiting for data that requires a repaint. Check that an idle camera displays asynchronously loaded content and stops requesting frames once work completes.

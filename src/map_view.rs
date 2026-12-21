@@ -6982,7 +6982,7 @@ impl MapView {
             skip_unchanged,
             self.frame_dirty || self.overlay_pending || !self.observing_self,
             // Keyframed dots move only where they are drawn: on the globe.
-            self.camera_in_motion()
+            self.camera_needs_frame()
                 || (self.globe_enabled
                     && crate::render::globe::transition_for_zoom(self.camera_control.camera().zoom) > 0.0
                     && self.altitude_animating()),
@@ -9961,7 +9961,14 @@ impl MapView {
         self.drag_start.is_some()
             || self.tilt_drag.is_some()
             || self.orbit_drag.is_some()
-            || self.pan_inertia.is_some()
+            || self.camera_needs_frame()
+    }
+
+    // A held pointer suppresses hover but does not advance the camera.
+    // A move notifies the view and changes the pose. Until then, painting
+    // a completed offscreen read must not start another identical read.
+    fn camera_needs_frame(&self) -> bool {
+        self.pan_inertia.is_some()
             || self.pending_zoom_input.is_some()
             || !self.camera_control.is_settled()
     }
@@ -26032,6 +26039,35 @@ mod tests {
                 view.set_story_layer_source(source, *above_labels).unwrap_or_else(|e| panic!("`{}`: {e:#}", source.layer_id));
             }
         });
+    }
+
+    #[test]
+    fn a_held_pointer_does_not_restart_a_completed_map_read() {
+        let mut view = test_map_view(13.0, 0.0, (800.0, 600.0));
+        view.observing_self = true;
+        let placement = FramePlacement {
+            bounds: gpui::Bounds::new(gpui::point(gpui::px(0.0), gpui::px(0.0)), gpui::size(gpui::px(800.0), gpui::px(600.0))),
+            viewport: gpui::size(gpui::px(800.0), gpui::px(600.0)),
+            scale_factor: 1.0,
+        };
+        let submitted = |v: &mut MapView| {
+            record_submitted_frame(&mut v.frame_dirty, &mut v.drawn_frame, *v.camera_control.camera(), placement);
+        };
+        view.drag_start = Some(gpui::point(gpui::px(200.0), gpui::px(200.0)));
+        submitted(&mut view);
+        assert!(view.camera_in_motion(), "suppress hover during a gesture");
+        assert!(!view.gpu_pass_owed_when(true, placement), "the press has already been drawn");
+        view.camera_control.apply(CameraIntent::PanBy { dx_px: 8.0, dy_px: 2.0, anchor_px: (200.0, 200.0) });
+        assert!(view.gpu_pass_owed_when(true, placement), "a changed pose must draw");
+        submitted(&mut view);
+        assert!(!view.gpu_pass_owed_when(true, placement));
+        view.frame_dirty = true;
+        assert!(view.gpu_pass_owed_when(true, placement), "a notification during readback must draw");
+        submitted(&mut view);
+        view.queue_zoom_towards_point(1.0, 200.0, 200.0, false);
+        assert!(view.gpu_pass_owed_when(true, placement), "a queued zoom must draw");
+        view.flush_pending_zoom_input();
+        assert!(view.gpu_pass_owed_when(true, placement), "an ease still has work to do");
     }
 
     /// Review F3: with skip-unchanged on and the camera still, a story
