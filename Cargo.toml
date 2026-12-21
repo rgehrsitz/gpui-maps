@@ -380,6 +380,10 @@ web-sys = { version = "0.3", features = ["Window", "Performance", "Request", "Re
 # `web_layer`: gpui's canvas, from the window's raw handle.
 raw-window-handle = "0.6"
 
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi"] }
+
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = "0.6"
 objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "AVSpeechSynthesis", "AVAudioSession", "AVAudioSessionTypes"] }

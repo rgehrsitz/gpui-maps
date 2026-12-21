@@ -22,6 +22,23 @@ use std::sync::Arc;
 
 use gpui::{px, Bounds, Corners, Pixels, RenderImage, Window};
 
+/// A completed read can land between compositor ticks. Wake just this
+/// window, without notifying the map or scheduling another GPU render.
+#[cfg(windows)]
+pub(crate) fn request_paint(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    if let RawWindowHandle::Win32(win) = handle.as_raw() {
+        // SAFETY: the borrowed HWND is live on this UI thread. A null
+        // rectangle invalidates the client area. No erase or forced draw.
+        unsafe {
+            InvalidateRect(win.hwnd.get() as *mut _, std::ptr::null(), 0);
+        }
+    }
+}
+
 /// The newest finished frame, and the ones it replaced.
 #[derive(Default)]
 pub(crate) struct OffscreenPresenter {
@@ -62,16 +79,18 @@ impl OffscreenPresenter {
 
     /// A read ended: `frame` is `(width, height, BGRA8 bytes)`, or `None`
     /// when the read failed (the last frame then stays on screen).
-    pub(crate) fn finish_read(&mut self, frame: Option<(u32, u32, Vec<u8>)>) {
+    /// Returns true only when a new image is ready for presentation.
+    pub(crate) fn finish_read(&mut self, frame: Option<(u32, u32, Vec<u8>)>) -> bool {
         self.in_flight = false;
-        let Some((width, height, bgra)) = frame else { return };
+        let Some((width, height, bgra)) = frame else { return false };
         // gpui's `RenderImage` is BGRA in an `RgbaImage` buffer -- the type
         // carries no channel order, only the size.
-        let Some(buffer) = image::RgbaImage::from_raw(width, height, bgra) else { return };
+        let Some(buffer) = image::RgbaImage::from_raw(width, height, bgra) else { return false };
         let image = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
         if let Some(old) = self.shown.replace(image) {
             self.retired.push(old);
         }
+        true
     }
 
     /// Says once that there is no GPU for the map; `true` the first time.
@@ -113,4 +132,21 @@ impl OffscreenPresenter {
             }
         }
     }
+}
+
+#[test]
+fn only_an_installed_image_requests_a_paint() {
+    let mut presenter = OffscreenPresenter::default();
+    presenter.begin_read();
+    assert!(presenter.finish_read(Some((1, 1, vec![0; 4]))));
+    let original = Arc::clone(presenter.shown.as_ref().unwrap());
+    for failed in [None, Some((1, 1, vec![0; 3]))] {
+        presenter.begin_read();
+        assert!(!presenter.finish_read(failed));
+        assert!(!presenter.in_flight());
+        assert!(Arc::ptr_eq(&original, presenter.shown.as_ref().unwrap()));
+    }
+    presenter.begin_read();
+    assert!(presenter.finish_read(Some((1, 1, vec![255; 4]))));
+    assert_eq!(presenter.retired.len(), 1);
 }

@@ -17893,8 +17893,14 @@ impl MapView {
             if let Err(err) = &frame {
                 crate::exec::warn(&format!("gpui-maps: a map frame could not be read back: {err}"));
             }
-            let _ = entity.update(cx, |view, _| view.offscreen.finish_read(frame.ok()));
-            let _ = window_handle.update(cx, |_, window, _| window.refresh());
+            let ready = entity.update(cx, |view, _| view.offscreen.finish_read(frame.ok())).unwrap_or(false);
+            let _ = window_handle.update(cx, |_, window, _| {
+                window.refresh();
+                if ready {
+                    #[cfg(windows)]
+                    crate::offscreen_presenter::request_paint(window);
+                }
+            });
         })
         .detach();
     }
