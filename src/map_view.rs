@@ -7074,6 +7074,19 @@ impl MapView {
         }
     }
 
+    /// Observe completed live image reads on the UI thread, before the next
+    /// window refresh. The argument is true for a valid image. Return false
+    /// to discard a superseded image and leave the preceding image in place.
+    /// A failed read always leaves the preceding image in place.
+    ///
+    /// Only applies to reads begun with this callback installed and to maps
+    /// presented in gpui's scene. A callback may update shared overlay state.
+    /// It runs inside the map update and must not re-enter the view or block.
+    /// No callback is needed for the default behaviour of accepting all images.
+    pub fn set_image_ready_callback(&mut self, callback: Option<Box<dyn FnMut(bool) -> bool>>) {
+        self.offscreen.set_image_ready_callback(callback);
+    }
+
     /// Whether the map is drawn into gpui's scene: always off macOS, except
     /// in a browser once its layer exists. Until then (the GPU and the layer
     /// are made on the first paints) the scene still shows the backdrop.

@@ -50,6 +50,8 @@ pub(crate) struct OffscreenPresenter {
     retired: Vec<Arc<RenderImage>>,
     /// A frame is being read back. The next one waits for it.
     in_flight: bool,
+    image_ready: Option<Box<dyn FnMut(bool) -> bool>>,
+    observing_read: bool,
     /// The GPU could not be brought up; said once, not on every paint.
     failed: bool,
     /// What the last `paint` drew, bottom first: gpui's test window keeps
@@ -73,8 +75,14 @@ impl OffscreenPresenter {
         self.in_flight
     }
 
+    pub(crate) fn set_image_ready_callback(&mut self, callback: Option<Box<dyn FnMut(bool) -> bool>>) {
+        self.image_ready = callback;
+        self.observing_read = false;
+    }
+
     pub(crate) fn begin_read(&mut self) {
         self.in_flight = true;
+        self.observing_read = self.image_ready.is_some();
     }
 
     /// A read ended: `frame` is `(width, height, BGRA8 bytes)`, or `None`
@@ -82,10 +90,13 @@ impl OffscreenPresenter {
     /// Returns true only when a new image is ready for presentation.
     pub(crate) fn finish_read(&mut self, frame: Option<(u32, u32, Vec<u8>)>) -> bool {
         self.in_flight = false;
-        let Some((width, height, bgra)) = frame else { return false };
         // gpui's `RenderImage` is BGRA in an `RgbaImage` buffer -- the type
         // carries no channel order, only the size.
-        let Some(buffer) = image::RgbaImage::from_raw(width, height, bgra) else { return false };
+        let buffer = frame.and_then(|(width, height, bgra)| image::RgbaImage::from_raw(width, height, bgra));
+        if std::mem::take(&mut self.observing_read) && self.image_ready.as_mut().is_some_and(|accept| !accept(buffer.is_some())) {
+            return false;
+        }
+        let Some(buffer) = buffer else { return false };
         let image = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
         if let Some(old) = self.shown.replace(image) {
             self.retired.push(old);
@@ -132,6 +143,43 @@ impl OffscreenPresenter {
             }
         }
     }
+}
+
+#[test]
+fn live_image_notification_can_keep_the_last_complete_image() {
+    use std::{cell::RefCell, rc::Rc};
+
+    let mut presenter = OffscreenPresenter::default();
+    let frame = || Some((1, 1, vec![0; 4]));
+    presenter.begin_read();
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let observed = Rc::clone(&calls);
+    presenter.set_image_ready_callback(Some(Box::new(move |ready| {
+        let mut log = observed.borrow_mut();
+        log.push(ready);
+        log.len() > 1
+    })));
+    // The callback was installed after this read began.
+    assert!(presenter.finish_read(frame()));
+    let original = Arc::clone(presenter.shown.as_ref().unwrap());
+    presenter.begin_read();
+    assert!(calls.borrow().is_empty());
+    assert!(!presenter.finish_read(frame()));
+    assert!(!presenter.in_flight());
+    for failed in [None, Some((1, 1, vec![0; 3]))] {
+        presenter.begin_read();
+        assert!(!presenter.finish_read(failed));
+    }
+    assert!(Arc::ptr_eq(&original, presenter.shown.as_ref().unwrap()));
+    assert!(presenter.retired.is_empty());
+    presenter.begin_read();
+    assert!(presenter.finish_read(frame()));
+    assert_eq!(*calls.borrow(), [true, false, false, true]);
+    assert_eq!(presenter.retired.len(), 1);
+    presenter.set_image_ready_callback(None);
+    presenter.begin_read();
+    assert!(presenter.finish_read(frame()));
+    assert_eq!(calls.borrow().len(), 4);
 }
 
 #[test]
