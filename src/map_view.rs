@@ -1,4 +1,5 @@
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
 mod altitude;
 mod arcs;
 mod heatmaps;
@@ -1251,6 +1252,27 @@ impl GpuState {
     }
 }
 
+/// An opt-in group for native maps presented as images. The first offscreen
+/// paint selects the adapter, builds the tile pipeline and discovers fonts.
+/// Subsequent views in this group reuse that device and pipeline, and start
+/// with independent copies of the same font database. Use a fresh group to
+/// pick up a changed adapter or newly installed fonts.
+///
+/// Create one group per set of related windows. The last handle (including
+/// handles held by views) releases the cache. No global state is installed.
+#[derive(Clone, Default)]
+pub struct OffscreenResources(Rc<OnceCell<OffscreenSeed>>);
+
+struct OffscreenSeed {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: Rc<TilePipeline>,
+    locale: String,
+    fonts: glyphon::fontdb::Database,
+}
+
 /// Lazily-initialized GPU/window-native state — created on first paint, once
 /// a real window (and therefore a real `raw_window_handle`) exists. `None`
 /// until then.
@@ -1268,7 +1290,7 @@ struct GpuState {
     /// up until `rebind_gpu` needed a *second* surface built later, from a
     /// throwaway `Instance` of its own, against this same `adapter`.
     instance: wgpu::Instance,
-    pipeline: TilePipeline,
+    pipeline: Rc<TilePipeline>,
     /// One `fill-extrusion` uniform per extruded layer of the frame's
     /// `render::frame_plan::extrusion_plan`, rewritten every frame.
     extrusion_params: crate::render::extrusion_gpu::ExtrusionParamsGpu,
@@ -4802,6 +4824,7 @@ pub struct MapView {
     /// which is the same bargain `install_mesh` strikes for GPU buffers.
     overlay_mesh_arena: Arc<std::sync::Mutex<Option<crate::render::TileMesh>>>,
     gpu: RefCell<Option<GpuState>>,
+    offscreen_resources: Option<OffscreenResources>,
     gpu_meshes: RefCell<tile_source::TileCache<Arc<CachedTile>>>,
     /// The CPU-side triangulation `gpu_meshes`' GPU buffers were (or will
     /// be) built from -- see `CachedMesh`'s doc comment for why this is a
@@ -5645,6 +5668,7 @@ impl MapView {
             overlay_last_zoom: (0.0, None),
             overlay_mesh_arena: Arc::new(std::sync::Mutex::new(None)),
             gpu: RefCell::new(None),
+            offscreen_resources: None,
             gpu_meshes: RefCell::new(tile_source::TileCache::with_byte_budget(
                 MAX_VISIBLE_TILES,
                 GPU_MESH_BUDGET_BYTES,
@@ -7074,6 +7098,20 @@ impl MapView {
         }
     }
 
+    /// Share native offscreen initialization with other maps using this
+    /// group. Set before the first paint. Returns false if a device is
+    /// already installed. Camera buffers, styles, atlases, tile caches,
+    /// render targets, readback and overlay state stay local to each map.
+    /// Window-surface and browser initialization never populate this cache.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_offscreen_resources(&mut self, resources: OffscreenResources) -> bool {
+        if self.gpu.get_mut().is_some() {
+            return false;
+        }
+        self.offscreen_resources = Some(resources);
+        true
+    }
+
     /// Observe completed live image reads on the UI thread, before the next
     /// window refresh. The argument is true for a valid image. Return false
     /// to discard a superseded image and leave the preceding image in place.
@@ -8040,19 +8078,41 @@ impl MapView {
             adapter,
             ctx,
             color_format,
+            None,
             #[cfg(target_os = "macos")]
             Some(layer),
         );
         Ok(())
     }
 
-    /// A GPU of this map's own with no window behind it, for
+    /// A GPU with no window behind it, for
     /// [`Self::render_offscreen`] on a map that has never painted: the
     /// same pipelines in the format a macOS surface would have picked
     /// (`Bgra8Unorm`, the UNORM sibling -- see `ensure_gpu`), and no
     /// layer. A later window paint gives it one (`ensure_gpu`).
     fn ensure_gpu_headless(&self) -> anyhow::Result<()> {
         if self.gpu.borrow().is_some() {
+            return Ok(());
+        }
+        if let Some(seed) = self
+            .offscreen_resources
+            .as_ref()
+            .and_then(|group| group.0.get())
+        {
+            let ctx = GpuContext {
+                device: seed.device.clone(),
+                queue: seed.queue.clone(),
+                max_buffer_size: seed.device.limits().max_buffer_size,
+            };
+            self.install_gpu_state(
+                seed.instance.clone(),
+                seed.adapter.clone(),
+                ctx,
+                wgpu::TextureFormat::Bgra8Unorm,
+                Some(seed),
+                #[cfg(target_os = "macos")]
+                None,
+            );
             return Ok(());
         }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -8068,9 +8128,25 @@ impl MapView {
             adapter,
             ctx,
             wgpu::TextureFormat::Bgra8Unorm,
+            None,
             #[cfg(target_os = "macos")]
             None,
         );
+        // Publish only a complete state. A failed adapter/device request
+        // leaves the group empty and the next view can retry.
+        if let Some(group) = &self.offscreen_resources {
+            let gpu = self.gpu.borrow();
+            let gpu = gpu.as_ref().expect("installed above");
+            group.0.get_or_init(|| OffscreenSeed {
+                instance: gpu.instance.clone(),
+                adapter: gpu.adapter.clone(),
+                device: gpu.ctx.device.clone(),
+                queue: gpu.ctx.queue.clone(),
+                pipeline: gpu.pipeline.clone(),
+                locale: gpu.glyphon_font_system.locale().to_owned(),
+                fonts: gpu.glyphon_font_system.db().clone(),
+            });
+        }
         Ok(())
     }
 
@@ -8202,7 +8278,7 @@ impl MapView {
                 }
             };
             let _ = entity.update(cx, |view, _| {
-                view.install_gpu_state(instance, adapter, ctx, wgpu::TextureFormat::Rgba8Unorm);
+                view.install_gpu_state(instance, adapter, ctx, wgpu::TextureFormat::Rgba8Unorm, None);
             });
             let _ = window_handle.update(cx, |_, window, _| window.refresh());
         })
@@ -8217,9 +8293,13 @@ impl MapView {
         adapter: wgpu::Adapter,
         ctx: GpuContext,
         color_format: wgpu::TextureFormat,
+        shared: Option<&OffscreenSeed>,
         #[cfg(target_os = "macos")] layer: Option<crate::render::MapLayer>,
     ) {
-        let pipeline = TilePipeline::new(&ctx, color_format);
+        let pipeline = shared.map_or_else(
+            || Rc::new(TilePipeline::new(&ctx, color_format)),
+            |seed| seed.pipeline.clone(),
+        );
         let plate_pipeline = PlatePipeline::new(&ctx, color_format);
         let debug_pipeline = crate::render::DebugPipeline::new(&ctx, color_format);
         // NOT `FontSystem::new()`: that installs cosmic-text's fallback
@@ -8228,7 +8308,10 @@ impl MapView {
         // with a table that names every platform's faces per script, so a
         // label in a script the requested family cannot draw finds a face
         // that can. See that module's doc comment.
-        let glyphon_font_system = crate::font_fallback::new_font_system();
+        let glyphon_font_system =
+            shared.map_or_else(crate::font_fallback::new_font_system, |seed| {
+                crate::font_fallback::new_font_system_from_db(seed.locale.clone(), seed.fonts.clone())
+            });
         let glyphon_swash_cache = glyphon::SwashCache::new();
         let glyphon_cache = glyphon::Cache::new(&ctx.device);
         let glyphon_viewport = glyphon::Viewport::new(&ctx.device, &glyphon_cache);
@@ -39262,6 +39345,56 @@ mod cache_budget_tests {
 
     fn empty_style() -> style::Style {
         style::Style { layers: Vec::new(), sprite: None, sky: Default::default() }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn offscreen_group_reuses_device_and_pipeline_but_not_view_state() -> anyhow::Result<()> {
+        use glyphon::fontdb::Family;
+        let group = OffscreenResources::default();
+        let weak = Rc::downgrade(&group.0);
+        let mut a = view();
+        let mut b = view();
+        assert!(a.set_offscreen_resources(group.clone()));
+        assert!(b.set_offscreen_resources(group.clone()));
+        assert!(group.0.get().is_none());
+        a.ensure_gpu_headless()?;
+        assert!(!a.set_offscreen_resources(OffscreenResources::default()));
+        // A local font override after initialization must never reach a peer.
+        a.gpu
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .glyphon_font_system
+            .db_mut()
+            .set_serif_family("Local");
+        b.ensure_gpu_headless()?;
+        {
+            let first = a.gpu.borrow();
+            let second = b.gpu.borrow();
+            let (x, y) = (first.as_ref().unwrap(), second.as_ref().unwrap());
+            assert_eq!(x.ctx.device, y.ctx.device);
+            assert_eq!(x.ctx.queue, y.ctx.queue);
+            assert!(Rc::ptr_eq(&x.pipeline, &y.pipeline));
+            assert_ne!(x.camera_buffer.handle(), y.camera_buffer.handle());
+            assert_ne!(
+                x.glyphon_font_system.db().family_name(&Family::Serif),
+                y.glyphon_font_system.db().family_name(&Family::Serif)
+            );
+        }
+        drop(a);
+        drop(group);
+        b.ensure_gpu_headless()?;
+        let separate = view();
+        separate.ensure_gpu_headless()?;
+        // Device IDs can repeat across wgpu instances. Compare ownership.
+        assert!(!Rc::ptr_eq(
+            &separate.gpu.borrow().as_ref().unwrap().pipeline,
+            &b.gpu.borrow().as_ref().unwrap().pipeline,
+        ));
+        drop(b);
+        assert!(weak.upgrade().is_none());
+        Ok(())
     }
 
     /// A `BakedTile` whose five values are empty and whose five WEIGHTS
